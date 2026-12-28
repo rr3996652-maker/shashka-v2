@@ -141,8 +141,21 @@ function applyMove(b, m) {
 function otherColor(c) { return c === "w" ? "b" : "w"; }
 
 // ---------- O'yin oqimi ----------
+let starting = false;
 function startGame(m) {
+  if (starting) return;
+  starting = true;
+  const go = () => { starting = false; beginGame(m); };
+  if (AdController) {
+    AdController.show().then(go).catch(go);
+  } else {
+    go();
+  }
+}
+
+function beginGame(m) {
   gen++;
+  botPlan = [];
   mode = m;
   board = newBoard();
   turn = "w";
@@ -220,24 +233,99 @@ function scheduleBot() {
   setTimeout(() => { if (g === gen) botStep(); }, 500);
 }
 
+// ---------- Kuchli bot (minimax + alpha-beta) ----------
+const BOT_DEPTH = 4;
+let botPlan = [];
+
+function evaluate(b) {
+  let s = 0;
+  for (let r = 0; r < 8; r++)
+    for (let c = 0; c < 8; c++) {
+      const p = b[r][c];
+      if (!p) continue;
+      let v = p.k ? 1.6 : 1;
+      if (!p.k) v += (p.c === "b" ? r : 7 - r) * 0.05;
+      if (r >= 2 && r <= 5 && c >= 2 && c <= 5) v += 0.1;
+      s += p.c === "b" ? v : -v;
+    }
+  return s;
+}
+
+// Bitta to'liq yurish (ko'p bosqichli urish bilan) natijalari
+function collectTurn(b, color, m, seq, out) {
+  const wasKing = b[m.from[0]][m.from[1]].k;
+  const nb = applyMove(b, m);
+  const path = [...seq, m];
+  const promoted = !wasKing && nb[m.to[0]][m.to[1]].k;
+  if (m.cap && !promoted) {
+    const next = allMoves(nb, color, m.to);
+    if (next.length) {
+      for (const n of next) collectTurn(nb, color, n, path, out);
+      return;
+    }
+  }
+  out.push({ board: nb, moves: path });
+}
+
+function turnResults(b, color) {
+  const out = [];
+  for (const m of allMoves(b, color)) collectTurn(b, color, m, [], out);
+  return out;
+}
+
+function minimax(b, color, depth, alpha, beta) {
+  if (depth === 0) return evaluate(b);
+  const opts = turnResults(b, color);
+  if (opts.length === 0) return color === "b" ? -1000 : 1000;
+  const maximizing = color === "b";
+  let best = maximizing ? -Infinity : Infinity;
+  for (const o of opts) {
+    const v = minimax(o.board, otherColor(color), depth - 1, alpha, beta);
+    if (maximizing) { best = Math.max(best, v); alpha = Math.max(alpha, v); }
+    else { best = Math.min(best, v); beta = Math.min(beta, v); }
+    if (beta <= alpha) break;
+  }
+  return best;
+}
+
 function botStep() {
   if (gameOver || !isBotTurn()) return;
-  const legal = allMoves(board, "b", chain || undefined);
-  if (legal.length === 0) { endTurn(); render(); return; }
-  const m = legal[Math.floor(Math.random() * legal.length)];
-  doMove(m);
+
+  // Rejа bor bo'lsa, shuni davom ettirish (ko'p bosqichli urish)
+  if (botPlan.length) { doMove(botPlan.shift()); return; }
+
+  // Ko'p bosqichli urish o'rtasida bo'lsa (reja yo'q), oddiy davom
+  if (chain) {
+    const legal = allMoves(board, "b", chain);
+    if (legal.length) doMove(legal[0]);
+    else { endTurn(); render(); }
+    return;
+  }
+
+  const opts = turnResults(board, "b");
+  if (opts.length === 0) { endTurn(); render(); return; }
+
+  let best = -Infinity, pick = opts[0];
+  for (const o of opts) {
+    const v = minimax(o.board, "w", BOT_DEPTH - 1, -Infinity, Infinity);
+    if (v > best) { best = v; pick = o; }
+  }
+  botPlan = pick.moves.slice();
+  doMove(botPlan.shift());
 }
 
 // ---------- Qaytarish ----------
 function undo() {
-  if (!history || history.length === 0 || gameOver) return;
-  gen++;
+  if (!history || history.length === 0) return;
+  gen++;               // bot'ning kutilayotgan yurishini bekor qilish
+  botPlan = [];
   chain = null;
   selected = null;
   validMoves = [];
+  gameOver = false;
   let h = history.pop();
-  // Bot rejimida o'yinchi navbatiga qaytish uchun ikki qadam orqaga
-  if (mode === "bot" && h.turn === "b" && history.length) h = history.pop();
+  // Bot rejimida o'yinchi navbatiga qaytish uchun bot yurishini ham qaytarish
+  while (mode === "bot" && h.turn === "b" && history.length) h = history.pop();
   board = h.board;
   turn = h.turn;
   render();
