@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Shashka</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="https://sad.adsgram.ai/js/sad.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  body {
+    background: #163a28; color: #f5f2eb; font-family: system-ui, sans-serif;
+    text-align: center; min-height: 100vh; padding: 16px 8px;
+  }
+  h1 { font-size: 28px; margin-bottom: 4px; }
+  #status { min-height: 24px; margin: 8px 0 12px; opacity: .9; font-size: 16px; }
+  #board {
+    display: grid; grid-template-columns: repeat(8, 1fr);
+    width: min(92vw, 400px); aspect-ratio: 1; margin: 0 auto;
+    border: 8px solid #6b3e1f; border-radius: 6px; overflow: hidden;
+  }
+  .cell { display: flex; align-items: center; justify-content: center; position: relative; cursor: pointer; }
+  .dark { background: #b07d4f; }
+  .light { background: #ecd9b5; }
+  .cell.sel { box-shadow: inset 0 0 0 3px #ffd54a; }
+  .cell.move::after {
+    content: ""; width: 24%; height: 24%; border-radius: 50%;
+    background: rgba(255, 213, 74, .9); position: absolute;
+  }
+  .piece {
+    width: 76%; height: 76%; border-radius: 50%;
+    box-shadow: 0 3px 5px rgba(0, 0, 0, .4);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 18px; font-weight: bold;
+  }
+  .w { background: radial-gradient(circle at 35% 30%, #ffffff, #cfcfcf); border: 3px solid #9a9a9a; color: #6b4b00; }
+  .b { background: radial-gradient(circle at 35% 30%, #5a5a5a, #1d1d1d); border: 3px solid #000; color: #ffd54a; }
+  .controls { margin-top: 14px; }
+  .controls button {
+    margin: 4px; padding: 10px 14px; border: 0; border-radius: 10px;
+    font-size: 15px; background: #e8e0c8; color: #222; cursor: pointer;
+  }
+  .controls button.active { background: #d9a93a; }
+  .controls button:disabled { opacity: .5; cursor: default; }
+  .reward { background: #3a7bd5 !important; color: #fff !important; }
+</style>
+</head>
+<body>
+
+<h1>Shashka</h1>
+<div id="status"></div>
+<div id="board"></div>
+
+<div class="controls">
+  <button id="btnBot" onclick="startGame('bot')">Bot bilan</button>
+  <button id="btnTwo" onclick="startGame('two')">Ikki kishi</button>
+  <br>
+  <button id="btnUndo" onclick="undo()">Yurishni qaytarish</button>
+  <button id="btnHint" class="reward" onclick="hintWithAd()">Maslahat (reklama)</button>
+</div>
+
+<script>
+// ---------- Telegram ----------
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); }
+
+// ---------- AdsGram ----------
+// YOUR_BLOCK_ID o'rniga AdsGram'dan olingan Reward Block ID ni yozing
+const AD_BLOCK_ID = "YOUR_BLOCK_ID";
+let AdController = null;
+if (window.Adsgram && AD_BLOCK_ID !== "YOUR_BLOCK_ID") {
+  AdController = window.Adsgram.init({ blockId: AD_BLOCK_ID });
+}
+
+// ---------- Holat ----------
+let board, turn, mode, selected, validMoves, chain, history, gameOver, gen = 0;
+
+const $board = document.getElementById("board");
+const $status = document.getElementById("status");
+
+function inB(r, c) { return r >= 0 && r < 8 && c >= 0 && c < 8; }
+
+function newBoard() {
+  const b = Array.from({ length: 8 }, () => Array(8).fill(null));
+  for (let r = 0; r < 8; r++)
+    for (let c = 0; c < 8; c++) {
+      if ((r + c) % 2 === 1) {
+        if (r < 3) b[r][c] = { c: "b", k: false };
+        if (r > 4) b[r][c] = { c: "w", k: false };
+      }
+    }
+  return b;
+}
+
+// Bitta dona uchun yurishlar (faqat urishlar yoki faqat oddiy yurishlar)
+function piecePlays(b, r, c, capsOnly) {
+  const p = b[r][c];
+  if (!p) return [];
+  const dirs = p.k
+    ? [[-1, -1], [-1, 1], [1, -1], [1, 1]]
+    : (p.c === "w" ? [[-1, -1], [-1, 1]] : [[1, -1], [1, 1]]);
+  const caps = [], steps = [];
+  for (const [dr, dc] of dirs) {
+    const nr = r + dr, nc = c + dc;
+    const jr = r + 2 * dr, jc = c + 2 * dc;
+    if (inB(nr, nc) && b[nr][nc] && b[nr][nc].c !== p.c && inB(jr, jc) && !b[jr][jc]) {
+      caps.push({ from: [r, c], to: [jr, jc], cap: [nr, nc] });
+    } else if (inB(nr, nc) && !b[nr][nc]) {
+      steps.push({ from: [r, c], to: [nr, nc], cap: null });
+    }
+  }
+  if (capsOnly) return caps;
+  return caps.length ? caps : steps;
+}
+
+// Rang bo'yicha barcha qonuniy yurishlar. Urish majburiy.
+// fromPos berilsa, faqat shu donaning yurishlari qaytadi (ko'p bosqichli urish uchun).
+function allMoves(b, color, fromPos) {
+  let caps = [], steps = [];
+  for (let r = 0; r < 8; r++)
+    for (let c = 0; c < 8; c++) {
+      if (!b[r][c] || b[r][c].c !== color) continue;
+      if (fromPos && (fromPos[0] !== r || fromPos[1] !== c)) continue;
+      caps.push(...piecePlays(b, r, c, true));
+      steps.push(...piecePlays(b, r, c, false).filter(m => !m.cap));
+    }
+  return caps.length ? caps : (fromPos ? [] : steps);
+}
+
+function applyMove(b, m) {
+  const nb = b.map(row => row.map(x => (x ? { ...x } : null)));
+  const p = nb[m.from[0]][m.from[1]];
+  nb[m.from[0]][m.from[1]] = null;
+  nb[m.to[0]][m.to[1]] = p;
+  if (m.cap) nb[m.cap[0]][m.cap[1]] = null;
+  if (p.c === "w" && m.to[0] === 0) p.k = true;
+  if (p.c === "b" && m.to[0] === 7) p.k = true;
+  return nb;
+}
+
+function otherColor(c) { return c === "w" ? "b" : "w"; }
+
+// ---------- O'yin oqimi ----------
+function startGame(m) {
+  gen++;
+  mode = m;
+  board = newBoard();
+  turn = "w";
+  selected = null;
+  validMoves = [];
+  chain = null;
+  history = [];
+  gameOver = false;
+  setActive(m === "bot" ? "btnBot" : "btnTwo");
+  render();
+}
+
+function setActive(id) {
+  document.getElementById("btnBot").classList.toggle("active", id === "btnBot");
+  document.getElementById("btnTwo").classList.toggle("active", id === "btnTwo");
+}
+
+function isBotTurn() { return mode === "bot" && turn === "b"; }
+
+function onCellClick(r, c) {
+  if (gameOver || isBotTurn() || !board) return;
+  const target = validMoves.find(m => m.to[0] === r && m.to[1] === c);
+  if (selected && target) { doMove(target); return; }
+
+  if (chain) return; // ko'p bosqichli urish davom etayotganda boshqa dona tanlanmaydi
+  const p = board[r][c];
+  if (!p || p.c !== turn) { selected = null; validMoves = []; render(); return; }
+  const legal = allMoves(board, turn).filter(m => m.from[0] === r && m.from[1] === c);
+  selected = legal.length ? [r, c] : null;
+  validMoves = legal;
+  render();
+}
+
+function doMove(m) {
+  if (!chain) history.push({ board, turn });
+  const wasKing = board[m.from[0]][m.from[1]].k;
+  board = applyMove(board, m);
+  const promoted = !wasKing && board[m.to[0]][m.to[1]].k;
+
+  if (m.cap && !promoted) {
+    const next = allMoves(board, turn, m.to);
+    if (next.length) {
+      chain = m.to;
+      selected = m.to;
+      validMoves = next;
+      render();
+      if (isBotTurn()) scheduleBot();
+      return;
+    }
+  }
+
+  endTurn();
+  render();
+  if (isBotTurn()) scheduleBot();
+}
+
+function endTurn() {
+  chain = null;
+  selected = null;
+  validMoves = [];
+  turn = otherColor(turn);
+  if (allMoves(board, turn).length === 0) {
+    gameOver = true;
+    const winner = otherColor(turn);
+    if (mode === "bot") {
+      $status.textContent = winner === "w" ? "Siz yutdingiz! 🎉" : "Bot yutdi.";
+    } else {
+      $status.textContent = (winner === "w" ? "Oq" : "Qora") + " yutdi! 🎉";
+    }
+  }
+}
+
+function scheduleBot() {
+  const g = gen;
+  setTimeout(() => { if (g === gen) botStep(); }, 500);
+}
+
+function botStep() {
+  if (gameOver || !isBotTurn()) return;
+  const legal = allMoves(board, "b", chain || undefined);
+  if (legal.length === 0) { endTurn(); render(); return; }
+  const m = legal[Math.floor(Math.random() * legal.length)];
+  doMove(m);
+}
+
+// ---------- Qaytarish ----------
+function undo() {
+  if (!history || history.length === 0 || gameOver) return;
+  gen++;
+  chain = null;
+  selected = null;
+  validMoves = [];
+  let h = history.pop();
+  // Bot rejimida o'yinchi navbatiga qaytish uchun ikki qadam orqaga
+  if (mode === "bot" && h.turn === "b" && history.length) h = history.pop();
+  board = h.board;
+  turn = h.turn;
+  render();
+}
+
+// ---------- Maslahat (reklama bilan) ----------
+function hintWithAd() {
+  if (gameOver || isBotTurn()) return;
+  if (!AdController) {
+    $status.textContent = "Reklama hozir tayyor emas. O'yin davom etadi.";
+    return;
+  }
+  AdController.show()
+    .then(() => { giveHint(); })
+    .catch(() => { $status.textContent = "Reklama hozir mavjud emas. O'yin davom etadi."; });
+}
+
+function giveHint() {
+  if (chain) { validMoves = validMoves; render(); return; }
+  const legal = allMoves(board, turn);
+  if (!legal.length) return;
+  const from = legal[0].from;
+  selected = from;
+  validMoves = legal.filter(m => m.from[0] === from[0] && m.from[1] === from[1]);
+  render();
+  $status.textContent = "Maslahat: sariq nuqtalar yurish mumkin bo'lgan joylar.";
+}
+
+// ---------- Chizish ----------
+function render() {
+  $board.innerHTML = "";
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const cell = document.createElement("div");
+      cell.className = "cell " + ((r + c) % 2 === 1 ? "dark" : "light");
+      if (selected && selected[0] === r && selected[1] === c) cell.classList.add("sel");
+      if (validMoves.some(m => m.to[0] === r && m.to[1] === c)) cell.classList.add("move");
+      const p = board[r][c];
+      if (p) {
+        const d = document.createElement("div");
+        d.className = "piece " + p.c;
+        if (p.k) d.textContent = "♛";
+        cell.appendChild(d);
+      }
+      cell.onclick = () => onCellClick(r, c);
+      $board.appendChild(cell);
+    }
+  }
+  updateStatus();
+  document.getElementById("btnUndo").disabled = !history || history.length === 0;
+  document.getElementById("btnHint").disabled = gameOver || isBotTurn();
+}
+
+function updateStatus() {
+  if (gameOver) return;
+  if (mode === "bot") {
+    $status.textContent = isBotTurn() ? "Bot yuryapti..." : (chain ? "Yana urish kerak" : "Sizning yurishingiz (oq)");
+  } else {
+    const name = turn === "w" ? "Oq" : "Qora";
+    $status.textContent = chain ? name + ": yana urish kerak" : name + " yuradi";
+  }
+}
+
+// Boshlang'ich holat: rejim tanlanmaguncha doska ko'rsatiladi
+board = newBoard();
+turn = "w";
+mode = "bot";
+selected = null;
+validMoves = [];
+chain = null;
+history = [];
+gameOver = false;
+setActive("btnBot");
+render();
+</script>
+</body>
+</html>
